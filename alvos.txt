@@ -1,0 +1,5 @@
+# O que este repositório compila. Uma linha por alvo: nome|repositório|commit (40 hex)|protocolo|descrição
+# O workflow só aceita nomes desta lista, e só o commit exato indicado aqui.
+nekiro-7.72|nekiro/TFS-1.5-Downgrades|a4675433d0e5c0001d37d4cab1241120216597e4|7.72|TFS 1.5 downgrade 7.72 (nekiro)
+nekiro-8.0|nekiro/TFS-1.5-Downgrades|bc4fdaebea95bc00b416991731d1eb556e14db3e|8.00|TFS 1.5 downgrade 8.00 (nekiro)
+nekiro-8.60|nekiro/TFS-1.5-Downgrades|fc9157b919405ecde6f30e471255be4e2746884e|8.60|TFS 1.5 downgrade 8.60 (nekiro)

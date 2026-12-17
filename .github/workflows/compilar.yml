@@ -1,0 +1,154 @@
+name: Compilar e publicar
+
+# Só roda quando o dono do repositório pede (aba Actions → "Compilar e publicar" → Run workflow).
+# Não roda em push nem em pull request, então ninguém de fora consegue disparar uma compilação.
+on:
+  workflow_dispatch:
+    inputs:
+      alvo:
+        description: Qual servidor compilar (lista em alvos.txt)
+        type: choice
+        required: true
+        options:
+          - nekiro-7.72
+          - nekiro-8.0
+          - nekiro-8.60
+
+permissions: {}
+
+concurrency:
+  group: compilar-${{ inputs.alvo }}
+  cancel-in-progress: false
+
+jobs:
+  compilar:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    permissions:
+      contents: write        # criar a release
+      id-token: write        # atestado de procedência (Sigstore)
+      attestations: write
+    env:
+      VCPKG_COMMIT: 9eec002df1cd109f8f104cd966a763daf9751489   # vcpkg 2026.10.16, o mesmo do vcpkg.json
+    steps:
+      - name: Baixar este repositório
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ler o alvo em alvos.txt
+        id: alvo
+        shell: pwsh
+        env:
+          ALVO: ${{ inputs.alvo }}
+        run: |
+          $linhas = Get-Content alvos.txt | Where-Object { $_ -and -not $_.StartsWith('#') }
+          $achadas = @($linhas | Where-Object { ($_ -split '\|')[0] -ceq $env:ALVO })
+          if ($achadas.Count -ne 1) { throw "Alvo '$env:ALVO' não está (ou está repetido) em alvos.txt" }
+          $nome, $repo, $commit, $protocolo, $desc = $achadas[0] -split '\|'
+          if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Repositório inválido: $repo" }
+          if ($commit -notmatch '^[0-9a-f]{40}$') { throw "Commit inválido: $commit" }
+          "nome=$nome"           >> $env:GITHUB_OUTPUT
+          "repo=$repo"           >> $env:GITHUB_OUTPUT
+          "commit=$commit"       >> $env:GITHUB_OUTPUT
+          "curto=$($commit.Substring(0,7))" >> $env:GITHUB_OUTPUT
+          "protocolo=$protocolo" >> $env:GITHUB_OUTPUT
+          "desc=$desc"           >> $env:GITHUB_OUTPUT
+
+      - name: Recusar se a release já existe (nunca substitui um executável publicado)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.alvo.outputs.nome }}-${{ steps.alvo.outputs.curto }}
+        run: |
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw "A release $env:TAG já existe." }
+          exit 0
+
+      - name: Baixar o código do commit exato e gerar o zip do código-fonte
+        shell: pwsh
+        env:
+          REPO: ${{ steps.alvo.outputs.repo }}
+          COMMIT: ${{ steps.alvo.outputs.commit }}
+          NOME: ${{ steps.alvo.outputs.nome }}
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/$env:REPO" $env:COMMIT
+          git -C src checkout -q FETCH_HEAD
+          $head = git -C src rev-parse HEAD
+          if ($head -ne $env:COMMIT) { throw "Baixei $head, esperava $env:COMMIT" }
+          New-Item -ItemType Directory -Force release | Out-Null
+          git -C src archive --format=zip --prefix="$env:NOME-$env:COMMIT/" -o "../release/codigo-fonte-$env:NOME-$env:COMMIT.zip" $env:COMMIT
+
+      - name: Preparar o vcpkg (versão fixa)
+        shell: pwsh
+        run: |
+          git clone -q https://github.com/microsoft/vcpkg.git "$env:RUNNER_TEMP\vcpkg"
+          git -C "$env:RUNNER_TEMP\vcpkg" checkout -q $env:VCPKG_COMMIT
+          & "$env:RUNNER_TEMP\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "bootstrap do vcpkg falhou" }
+
+      - name: Compilar
+        shell: pwsh
+        run: ./build.ps1 -Source src -Out "$env:RUNNER_TEMP\saida" -VcpkgRoot "$env:RUNNER_TEMP\vcpkg"
+
+      - name: Montar os arquivos da release
+        id: pacote
+        shell: pwsh
+        env:
+          REPO: ${{ steps.alvo.outputs.repo }}
+          COMMIT: ${{ steps.alvo.outputs.commit }}
+          NOME: ${{ steps.alvo.outputs.nome }}
+          CURTO: ${{ steps.alvo.outputs.curto }}
+          PROTOCOLO: ${{ steps.alvo.outputs.protocolo }}
+          DESC: ${{ steps.alvo.outputs.desc }}
+        run: |
+          $pacote = "$env:RUNNER_TEMP\saida\pacote"
+          @(
+            "$env:DESC - executável para Windows x64.",
+            "Código-fonte: https://github.com/$env:REPO/tree/$env:COMMIT (também anexado à release).",
+            "Licença: GNU GPL versão 2 (arquivo LICENSE). Sem garantia.",
+            "Compilado por https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          ) | Set-Content "$pacote\LEIA-ME.txt" -Encoding utf8
+          $zip = "release\$env:NOME-$env:CURTO-windows-x64.zip"
+          Compress-Archive -Path "$pacote\*" -DestinationPath $zip
+          Copy-Item "$pacote\tfs.exe" "release\tfs.exe"
+          $linhas = Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          $linhas | Set-Content release\SHA256SUMS.txt -Encoding ascii
+          $tamanho = (Get-Item $zip).Length
+          @(
+            "**$env:DESC** (protocolo $env:PROTOCOLO), compilado para Windows x64.",
+            "",
+            "- Código-fonte: [$env:REPO @ $env:CURTO](https://github.com/$env:REPO/tree/$env:COMMIT) - o zip do código-fonte deste commit está anexado.",
+            "- Licença: GNU GPL versão 2. Sem garantia.",
+            "- Executável estático (não precisa do Visual C++ instalado). Dependências: vcpkg $env:VCPKG_COMMIT, ver vcpkg.json.",
+            "- Máquina: $env:ImageOS $env:ImageVersion. Execução: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID",
+            "- Tamanho do zip: $tamanho bytes.",
+            "",
+            "SHA-256:",
+            '```',
+            $linhas,
+            '```'
+          ) | Set-Content release\notas.md -Encoding utf8
+          Get-Content release\notas.md
+
+      - name: Atestado de procedência
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/*.zip
+            release/tfs.exe
+
+      - name: Publicar a release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.alvo.outputs.nome }}-${{ steps.alvo.outputs.curto }}
+          DESC: ${{ steps.alvo.outputs.desc }}
+        run: |
+          $arquivos = Get-ChildItem release -File | Where-Object Name -ne 'notas.md' | ForEach-Object FullName
+          gh release create $env:TAG @arquivos --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+            --title "$env:DESC ($env:TAG)" --notes-file release\notas.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create falhou" }
