@@ -22,7 +22,7 @@ jobs:
       attestations: write
     env:
       REPO: opentibiabr/login-server
-      COMMIT: 9fd9ad894b5a894b7e204003af8c2ea24cbf77d0   # 04/12/2026
+      COMMIT: 2612930de4d97123a397f8f2cd0d5f784094af40   # 22/05/2026, da época do Canary 3.6.1 (antes do 2FA obrigatório)
       NOME: login-server
       GO_VERSION: 1.25.14
     steps:
